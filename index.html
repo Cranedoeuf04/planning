@@ -730,6 +730,7 @@ Object.assign(L.en,{notifDevicePush:'Get notifications on this device, even with
 Object.assign(L.nl,{notifDevicePush:'Meldingen ontvangen op dit toestel, ook als de site dicht is',notifIOS:'Op iPhone en iPad: zet de site eerst op het beginscherm (Safari → Deel → „Zet op beginscherm”), open ze via het icoon en kom dan hier terug.',pushOk:'Meldingen ingeschakeld op dit toestel',pushFail:'Meldingen konden niet worden ingeschakeld op dit toestel. Probeer het zo meteen opnieuw.',notifNotePush:'Verwijderingen komen als melding, maar staan niet in deze lijst.'});
 Object.assign(L.ru,{notifDevicePush:'Получать уведомления на этом устройстве, даже когда сайт закрыт',notifIOS:'На iPhone и iPad: сначала добавь сайт на экран «Домой» (Safari → Поделиться → «На экран „Домой“»), открой его с иконки и вернись сюда.',pushOk:'Уведомления включены на этом устройстве',pushFail:'Не удалось включить уведомления на этом устройстве. Попробуй ещё раз чуть позже.',notifNotePush:'Об удалениях приходит уведомление, но в этом списке их нет.'});
 
+Object.assign(L.fr,{alsoIn:'Aussi visible par'});Object.assign(L.en,{alsoIn:'Also visible to'});Object.assign(L.nl,{alsoIn:'Ook zichtbaar voor'});if(L.ru)Object.assign(L.ru,{alsoIn:'Также видят'});
 /* ---------- helpers ---------- */
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -873,7 +874,7 @@ function evColor(ev){
   if(by==='circle')return spaceColor(ev._space);
   return `var(--c-${catOf(ev.cat)})`;
 }
-const visible=e=>!state.hidden.spaces.has(e._space)&&!state.hidden.people.has(e.ownerUid);
+const visible=e=>!state.hidden.people.has(e.ownerUid)&&(e._spaces||[e._space]).some(s=>!state.hidden.spaces.has(s));
 
 /* ---------- Belgian calendar (school holidays + public holidays) ----------
    shown only when the viewer wants it (default: their time zone is Brussels)
@@ -890,7 +891,7 @@ const vacName=v=>t(v.k);
 function nextSchool(from){if(!beShown())return null;return BE_SCHOOL.find(v=>v.from>from)||null}
 
 /* "busy" = shown as a hatched block with only its times, no details */
-const isBusy=e=>state.busy.spaces.has(e._space)||state.busy.people.has(e.ownerUid);
+const isBusy=e=>(e._spaces||[e._space]).every(s=>state.busy.spaces.has(s))||state.busy.people.has(e.ownerUid);
 const full=e=>visible(e)&&!isBusy(e);
 const ownerShort=uid=>((state.profiles[uid]||{}).name)||t('someone');
 const busyLabel=e=>t('busyOf',{n:state.busy.spaces.has(e._space)?spaceName(e._space):ownerShort(e.ownerUid)});
@@ -979,7 +980,7 @@ let fb=null,auth=null;
 const unsubs={core:[],spaces:new Map(),member:null,user:null};
 const colRef=(sid,kind)=>fb.collection('spaces').doc(sid).collection(kind);
 const newId=()=>fb.collection('_').doc().id;
-const strip=o=>{const c={...o};delete c.id;delete c._space;return c};
+const strip=o=>{const c={...o};delete c.id;delete c._space;delete c._spaces;return c};
 const stamp=o=>({...o,editedBy:state.uid,updatedAt:nowIso()});
 function onWriteError(e){
   const code=e&&e.code;
@@ -989,18 +990,44 @@ function onWriteError(e){
 }
 /* writes are applied locally at once and synced in the background, also offline */
 function run(p,msgKey){if(msgKey)toast(t(msgKey));return p.then(()=>true,e=>{onWriteError(e);return false})}
-function saveItem(kind,x,data,targetSpace,msgKey){
+function saveItem(kind,x,data,targetSpace,msgKey,extraSpaces){
+  if(kind==='events'){
+    const from=x?(x._spaces||[x._space]):[];
+    const targets=targetSpace?[targetSpace,...(targetSpace===myPrivate()?[]:(extraSpaces||[]).filter(s=>s!==targetSpace&&s!==myPrivate()))]:(from.length?from:[myPrivate()]);
+    if(targets.length>1||from.length>1){
+      const id=x&&x.id?x.id:newId(),mine=mySpaces(),writeTo=targets.filter(s=>mine.includes(s)),doc={...data,spaces:targets};
+      const b=fb.batch();
+      writeTo.forEach(s=>b.set(colRef(s,kind).doc(id),doc));
+      from.filter(s=>!targets.includes(s)&&mine.includes(s)).forEach(s=>b.delete(colRef(s,kind).doc(id)));
+      const p=run(b.commit(),msgKey);writeTo.forEach(s=>pushAfter(p,{space:s,kind,id}));return p;
+    }
+  }
   const id=x&&x.id?x.id:newId(),from=x&&x._space,to=targetSpace||from||myPrivate();
   if(from&&from!==to){
     const b=fb.batch();b.set(colRef(to,kind).doc(id),data);b.delete(colRef(from,kind).doc(id));return pushAfter(run(b.commit(),msgKey),{space:to,kind,id});
   }
   return pushAfter(run(colRef(to,kind).doc(id).set(data),msgKey),{space:to,kind,id});
 }
-const delItem=(kind,x,msgKey)=>pushAfter(run(colRef(x._space,kind).doc(x.id).delete(),msgKey),{space:x._space,kind,id:x.id,deleted:true,title:String(x.title||'').slice(0,120),date:x.date||x.due||''});
+const delItem=(kind,x,msgKey)=>{
+  const info={kind,id:x.id,deleted:true,title:String(x.title||'').slice(0,120),date:x.date||x.due||''};
+  const sps=(x._spaces||[x._space]).filter(s=>s===x._space||mySpaces().includes(s));
+  if(sps.length<2)return pushAfter(run(colRef(x._space,kind).doc(x.id).delete(),msgKey),{space:x._space,...info});
+  const b=fb.batch();sps.forEach(s=>b.delete(colRef(s,kind).doc(x.id)));
+  const p=run(b.commit(),msgKey);sps.forEach(s=>pushAfter(p,{space:s,...info}));return p;
+};
 
 function stopSpaces(){unsubs.spaces.forEach(fns=>fns.forEach(f=>f()));unsubs.spaces.clear();state.evBy={};state.tkBy={};state.loadedSpaces.clear();rebuild()}
 function stopAll(){unsubs.core.forEach(f=>f());unsubs.core=[];stopSpaces();if(unsubs.member){unsubs.member();unsubs.member=null}if(unsubs.user){unsubs.user();unsubs.user=null}}
-function rebuild(){state.events=Object.values(state.evBy).flat();state.tasks=Object.values(state.tkBy).flat()}
+/* one event can live in several circles: the same id is stored in each circle and shown once */
+function rebuild(){
+  const m=new Map();
+  Object.entries(state.evBy).forEach(([sid,list])=>list.forEach(e=>{
+    const x=m.get(e.id);
+    if(x){if(!x._spaces.includes(sid))x._spaces.push(sid);if(Array.isArray(e.spaces)&&e.spaces[0]===sid)x._space=sid}
+    else m.set(e.id,{...e,_spaces:[sid]});
+  }));
+  state.events=[...m.values()];state.tasks=Object.values(state.tkBy).flat();
+}
 function syncSpaces(){
   const want=new Set(mySpaces());
   for(const [sid,fns] of unsubs.spaces)if(!want.has(sid)){fns.forEach(f=>f());unsubs.spaces.delete(sid);delete state.evBy[sid];delete state.tkBy[sid];state.loadedSpaces.delete(sid)}
@@ -1349,7 +1376,7 @@ function metaLine(ev){
   if(ev.location)parts.push(`<span>${esc(ev.location)}</span>`);
   if(!ev.allDay&&evTz(ev)!==VIEW_TZ)parts.push(`<span>${esc((ev.start||'')+'–'+(ev.end||'')+' '+tzCity(evTz(ev)))}</span>`);
   if(ev.ownerUid&&ev.ownerUid!==state.uid)parts.push(`<span style="display:inline-flex;gap:5px;align-items:center"><i class="dot" style="--sc:${personColor(ev.ownerUid)}"></i>${esc(personName(ev.ownerUid))}</span>`);
-  if(ev._space&&ev._space!==myPrivate())parts.push(`<span>${esc(spaceName(ev._space))}</span>`);
+  {const ss=(ev._spaces||[ev._space]).filter(s=>s&&s!==myPrivate());if(ss.length)parts.push(`<span>${esc(ss.map(spaceName).join(', '))}</span>`)}
   return parts.join('<span aria-hidden="true">·</span>');
 }
 function agItem(i,conf,opts={}){
@@ -1601,6 +1628,7 @@ function openEditor(ev,occDate,preset={}){
    <div class="field"><label for="f-title">${esc(t('fTitle'))}</label><input type="text" id="f-title" maxlength="120" value="${esc(e.title)}" placeholder="${esc(t('fTitlePh'))}"></div>
    <div class="field"><span class="lbl">${esc(t('category'))}</span><div class="chips" role="radiogroup" aria-label="${esc(t('category'))}">${CATK.map(k=>`<label class="chip" style="--cc:var(--c-${k})"><input type="radio" name="cat" value="${k}" ${catOf(e.cat)===k?'checked':''}><span>${esc(t('cat_'+k))}</span></label>`).join('')}</div></div>
    <div class="two"><div class="field"><label for="f-space">${esc(t('visibleBy'))}</label><select id="f-space" ${owner?'':'disabled'}>${owner?spaceOptions(e._space):`<option>${esc(spaceName(e._space))}</option>`}</select></div><div class="field"><label for="f-subject">${esc(t('subject'))}</label><select id="f-subject">${subjOptions(e.subject,e._space)}</select></div></div>
+   <div class="field" id="f-also-wrap"><span class="lbl">${esc(t('alsoIn'))}</span><div class="chips">${mySpaces().filter(s=>s!==myPrivate()).map(s=>`<label class="chip" style="--cc:${spaceColor(s)}"><input type="checkbox" name="f-also" value="${esc(s)}" ${(e._spaces||[]).includes(s)&&s!==e._space?'checked':''} ${owner?'':'disabled'}><span>${esc(spaceName(s))}</span></label>`).join('')}</div></div>
    <label class="check" id="f-common-wrap"><input type="checkbox" id="f-common" ${e.common?'checked':''} ${owner?'':'disabled'}> ${esc(t('common'))}</label>
    <div class="field"><label for="f-loc">${esc(t('location'))}</label><input type="text" id="f-loc" maxlength="80" value="${esc(e.location)}" placeholder="${esc(t('locPh'))}"></div>
    <div class="three"><div class="field"><label for="f-date">${esc(t(rec?'firstSession':'date'))}</label><input type="date" id="f-date" value="${esc(e.date)}"></div><div class="field f-time"><label for="f-start">${esc(t('start'))}</label><input type="time" id="f-start" value="${esc(e.start||'')}" step="300"></div><div class="field f-time"><label for="f-end">${esc(t('end'))}</label><input type="time" id="f-end" value="${esc(e.end||'')}" step="300"></div></div>
@@ -1615,7 +1643,10 @@ function openEditor(ev,occDate,preset={}){
    ${ro?'':`<div class="foot">${isNew?'':`<button type="button" class="btn danger" id="f-del">${esc(t(rec?'delSeries':'del'))}</button>`}<div class="r">${!isNew&&rec&&occDate?`<button type="button" class="btn" id="f-skip">${esc(t('cancelOn',{d:fmtShort(occDate)}))}</button>`:''}${!isNew?`<button type="button" class="btn" id="f-dup">${esc(t('duplicate'))}</button>`:''}${exc?`<button type="button" class="btn" id="f-restore">${esc(t('restoreSessions'))}</button>`:''}<button type="submit" class="btn primary">${esc(t('save'))}</button></div></div>`}
   </form>`,sh=>{
     const f=sh.querySelector('#ev-form'),ad=sh.querySelector('#f-allday'),rc=sh.querySelector('#f-recur'),sp=sh.querySelector('#f-space');
-    const sync=()=>{sh.querySelectorAll('.f-time').forEach(x=>x.hidden=ad.checked);sh.querySelector('#f-until-wrap').hidden=rc.value==='once';sh.querySelector('#f-vacskip-wrap').hidden=rc.value==='once';sh.querySelector('#f-common-wrap').hidden=owner?sp.value===myPrivate():e._space===myPrivate()};
+    const sync=()=>{sh.querySelectorAll('.f-time').forEach(x=>x.hidden=ad.checked);sh.querySelector('#f-until-wrap').hidden=rc.value==='once';sh.querySelector('#f-vacskip-wrap').hidden=rc.value==='once';sh.querySelector('#f-common-wrap').hidden=owner?sp.value===myPrivate():e._space===myPrivate();
+      const prim=owner?sp.value:e._space,also=[...sh.querySelectorAll('input[name=f-also]')];
+      also.forEach(i=>{const same=i.value===prim;i.closest('label').hidden=same;if(same)i.checked=false});
+      sh.querySelector('#f-also-wrap').hidden=prim===myPrivate()||!also.some(i=>i.value!==prim)||(!owner&&!also.some(i=>i.checked))};
     ad.addEventListener('change',sync);rc.addEventListener('change',sync);sp.addEventListener('change',sync);sync();
     {const vs=sh.querySelector('#f-vacskip');let touched=typeof e.vacSkip==='boolean';vs.addEventListener('change',()=>{touched=true});sp.addEventListener('change',()=>{if(!touched)vs.checked=circlePause(group(sp.value))})}
     const tzHint=()=>{const z=sh.querySelector('#f-tz').value,h=sh.querySelector('#f-tzhint'),dt=sh.querySelector('#f-date').value,s=mins(sh.querySelector('#f-start').value),en=mins(sh.querySelector('#f-end').value);
@@ -1643,16 +1674,16 @@ function openEditor(ev,occDate,preset={}){
       if(isNew)ls.set('planning.lastSpace',target);
       const doc=stamp({...(ev?strip(ev):{createdAt:nowIso(),ownerUid:state.uid}),...data});
       closeModal();
-      saveItem('events',ev,doc,target,isNew?'tAdded':'tSaved');
+      saveItem('events',ev,doc,owner?target:null,isNew?'tAdded':'tSaved',owner?[...sh.querySelectorAll('input[name=f-also]:checked')].map(i=>i.value):null);
     });
     const del=sh.querySelector('#f-del');if(del)del.addEventListener('click',()=>armDelete(del,()=>{closeModal();delItem('events',ev,'tDeleted')}));
     const skip=sh.querySelector('#f-skip');if(skip)skip.addEventListener('click',()=>{closeModal();saveItem('events',ev,stamp({...strip(ev),exceptions:[...new Set([...(ev.exceptions||[]),occDate])]}),null,'tSkipped')});
     const rs=sh.querySelector('#f-restore');if(rs)rs.addEventListener('click',()=>{closeModal();saveItem('events',ev,stamp({...strip(ev),exceptions:[]}),null,'tRestored')});
-    const dup=sh.querySelector('#f-dup');if(dup)dup.addEventListener('click',()=>openEditorCopy({...strip(ev),title:ev.title+t('copySuffix'),_space:owner?ev._space:myPrivate()}));
+    const dup=sh.querySelector('#f-dup');if(dup)dup.addEventListener('click',()=>openEditorCopy({...strip(ev),title:ev.title+t('copySuffix'),_space:owner?ev._space:myPrivate(),_spaces:owner?ev._spaces:null}));
   });
 }
 function openEditorCopy(copy){openEditor(null,null,{});const sh=$('#overlay .sheet');if(!sh)return;const s=(id,v)=>{const el=sh.querySelector(id);if(el)el.value=v??''};
-  s('#f-title',copy.title);s('#f-subject',copy.subject);s('#f-loc',copy.location);s('#f-date',copy.date);s('#f-start',copy.start);s('#f-end',copy.end);s('#f-recur',copy.recur||'once');s('#f-until',copy.until);s('#f-notes',copy.notes);s('#f-tz',evTz(copy));s('#f-space',copy._space);
+  s('#f-title',copy.title);s('#f-subject',copy.subject);s('#f-loc',copy.location);s('#f-date',copy.date);s('#f-start',copy.start);s('#f-end',copy.end);s('#f-recur',copy.recur||'once');s('#f-until',copy.until);s('#f-notes',copy.notes);s('#f-tz',evTz(copy));s('#f-space',copy._space);sh.querySelectorAll('input[name=f-also]').forEach(i=>{i.checked=(copy._spaces||[]).includes(i.value)&&i.value!==copy._space});
   const r=sh.querySelector(`input[name=cat][value="${catOf(copy.cat)}"]`);if(r)r.checked=true;const ad=sh.querySelector('#f-allday');ad.checked=!!copy.allDay;sh.querySelector('#f-common').checked=!!copy.common;if(typeof copy.vacSkip==='boolean')sh.querySelector('#f-vacskip').checked=copy.vacSkip;['#f-allday','#f-recur','#f-space'].forEach(q=>sh.querySelector(q).dispatchEvent(new Event('change')))}
 
 function openTask(x){
